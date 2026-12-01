@@ -10,9 +10,11 @@
 
 #include "pio_usb.h"
 #include "Adafruit_TinyUSB.h"
+#include "host/hcd.h"          // hcd_port_connect_status / hcd_event_device_* for the board auto-recovery
 #include "pico/util/queue.h"
 #include "pico/sync.h"
 #include "hardware/watchdog.h"
+#include <EEPROM.h>
 
 // Marker kept in a watchdog scratch register across our own stall reboot.
 #define STALL_MAGIC 0x6754EE01u
@@ -55,12 +57,57 @@ static void logf_core1(const char* fmt, ...) {
 }
 
 // ---------------------------------------------------------------- USB device side (core 0)
-enum { RID_KEYBOARD = 1, RID_MOUSE = 2 };
+enum { RID_KEYBOARD = 1, RID_MOUSE = 2, RID_CONSUMER = 3 };
 static const uint8_t desc_hid_report[] = {
   TUD_HID_REPORT_DESC_KEYBOARD(HID_REPORT_ID(RID_KEYBOARD)),
-  TUD_HID_REPORT_DESC_MOUSE(HID_REPORT_ID(RID_MOUSE))
+  TUD_HID_REPORT_DESC_MOUSE(HID_REPORT_ID(RID_MOUSE)),
+  TUD_HID_REPORT_DESC_CONSUMER(HID_REPORT_ID(RID_CONSUMER))
 };
 Adafruit_USBD_HID usb_hid;
+
+// ---------------------------------------------------------------- run-time button mapping (core 0 only)
+// Starts from the defaults in config.h, can be changed over serial ('!' commands, used by gtee-mapper.ps1)
+// and saved to flash with "!save".
+// (struct RuntimeConfig is in config.h: Arduino's generated prototypes would otherwise come before it)
+#define CFG_MAGIC   0x47544D31u   // "GTM1"
+#define CFG_VERSION 1
+static RuntimeConfig cfg;
+
+static uint32_t cfg_checksum(const RuntimeConfig& c) {
+  const uint8_t* p = (const uint8_t*)&c; uint32_t s = 0x1234;
+  for (size_t i = 0; i < offsetof(RuntimeConfig, sum); i++) s = s * 31 + p[i];
+  return s;
+}
+
+static void cfg_defaults() {
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.magic = CFG_MAGIC; cfg.version = CFG_VERSION; cfg.size = sizeof(cfg);
+  for (int i = 0; i < BUTTON_COUNT; i++) cfg.act[i] = DEFAULT_ACTIONS[i];
+  cfg.vol_en = VOLUME_COMBO_ENABLED; cfg.vol_mod = VOLUME_COMBO_MODIFIER;
+  cfg.vol_down = VOLUME_COMBO_DOWN;  cfg.vol_up = VOLUME_COMBO_UP;
+  cfg.mouse_scale = MOUSE_SCALE; cfg.mouse_inv_x = MOUSE_INVERT_X; cfg.mouse_inv_y = MOUSE_INVERT_Y;
+}
+
+static bool cfg_valid(const RuntimeConfig& c) {
+  if (c.magic != CFG_MAGIC || c.version != CFG_VERSION || c.size != sizeof(RuntimeConfig)) return false;
+  if (c.sum != cfg_checksum(c)) return false;
+  for (int i = 0; i < BUTTON_COUNT; i++) if (c.act[i].type > ACT_MEDIA) return false;
+  if (c.vol_mod >= BUTTON_COUNT || c.vol_down >= BUTTON_COUNT || c.vol_up >= BUTTON_COUNT) return false;
+  if (c.mouse_scale < 1 || c.mouse_scale > 10) return false;
+  return true;
+}
+
+static bool cfg_load() {
+  RuntimeConfig c; EEPROM.get(0, c);
+  if (!cfg_valid(c)) { cfg_defaults(); return false; }
+  cfg = c; return true;
+}
+
+static void cfg_save() {
+  cfg.sum = cfg_checksum(cfg);
+  EEPROM.put(0, cfg);
+  EEPROM.commit();   // briefly pauses core 1 (USB host) while the flash sector is written
+}
 
 // ---------------------------------------------------------------- USB host side (core 1)
 Adafruit_USBH_Host USBHost;
@@ -231,11 +278,34 @@ void setup1() {
 static volatile uint32_t core1_loops = 0;
 extern "C" uint32_t pio_usb_host_get_frame_number(void);
 
+// ---- Board auto-recovery (core 1). See BOARD_RECOVER_MS in config.h.
+#define HOST_RHPORT 1                       // USBHost.begin(1): PIO-USB root port
+static volatile uint32_t board_recoveries = 0;
+static void board_auto_recover() {
+  static uint32_t missing_since = 0, wait_ms = BOARD_RECOVER_MS, reattach_at = 0;
+  uint32_t now = millis();
+  if (reattach_at) {                        // second half of a re-attach: "plug" the board back in
+    if ((int32_t)(now - reattach_at) >= 0) { reattach_at = 0; missing_since = now; hcd_event_device_attach(HOST_RHPORT, false); }
+    return;
+  }
+  if (ctrl_addr) { missing_since = 0; wait_ms = BOARD_RECOVER_MS; return; }        // all good
+  if (!hcd_port_connect_status(HOST_RHPORT)) { missing_since = 0; return; }       // nothing plugged in: a real attach will come
+  if (!missing_since) { missing_since = now; return; }
+  if (now - missing_since < wait_ms) return;
+  board_recoveries++;
+  logf_core1("board connected but controls not mounted for %lu ms -> re-attaching it (#%lu)",
+             (unsigned long)(now - missing_since), (unsigned long)board_recoveries);
+  hcd_event_device_remove(HOST_RHPORT, false);    // "unplug" (TinyUSB unmounts the hub and everything behind it)
+  reattach_at = now + 300;
+  wait_ms = (wait_ms * 2 > BOARD_RECOVER_MAX_MS) ? BOARD_RECOVER_MAX_MS : wait_ms * 2;
+}
+
 void loop1() {
   core1_loops++;
   core1_where = 1;
   USBHost.task();
   core1_where = 2;
+  board_auto_recover();
   if (do_list) { do_list = false; list_devices(); }
   if (do_clear_halt) { do_clear_halt = false; if (ctrl_addr) run_clear_halt(ctrl_addr); else logf_core1("no controls device mounted"); }
   if (do_game_init) { do_game_init = false; if (ctrl_addr) run_game_init(ctrl_addr); else logf_core1("no controls device mounted"); }
@@ -269,6 +339,8 @@ void setup() {
 
   Serial.begin(115200);
   pinMode(LED_BUILTIN, OUTPUT);
+  EEPROM.begin(256);
+  cfg_load();
 #if PICO_HELP_PIN >= 0
   pinMode(PICO_HELP_PIN, INPUT_PULLUP);
 #endif
@@ -302,6 +374,65 @@ static void check_core1_alive() {
 
 static void print_help() {
   Serial.println("GTee IO Bridge. Commands: r = raw reports on/off, s = status, o = keyboard/mouse output on/off (starts OFF), l = log history + device list, g = send game start-up sequence, c = clear-halt both endpoints, k = keep-alive on/off, h = help");
+  Serial.println("Mapping (one line each, end with Enter): !get, !set btnN=type,code, !set vol=on,mod,down,up, !set mouse=scale,invx,invy, !save, !reload, !defaults, !state");
+  Serial.println("  types: 0 none, 1 key (HID usage), 2 mouse (1 left, 2 right, 4 middle), 3 media (233 vol up, 234 vol down, 226 mute, 205 play/pause)");
+}
+
+// Bit i set = button i (BUTTON_INPUTS order) is pressed right now, board and Pico-wired Help/Options combined.
+static uint32_t pressed_mask() {
+  uint8_t b[12]; bool have;
+  critical_section_enter_blocking(&state_lock);
+  have = have_report; for (int i = 0; i < 12; i++) b[i] = btn_bytes[i];
+  critical_section_exit(&state_lock);
+  if (!have) memset(b, 0xFF, sizeof(b));        // no board: nothing pressed
+#if PICO_HELP_PIN >= 0
+  if (digitalRead(PICO_HELP_PIN) == LOW)    b[7] &= ~(1u << 5);
+#endif
+#if PICO_OPTIONS_PIN >= 0
+  if (digitalRead(PICO_OPTIONS_PIN) == LOW) b[7] &= ~(1u << 6);
+#endif
+  uint32_t m = 0;
+  for (int i = 0; i < BUTTON_COUNT; i++) if (!(b[BUTTON_INPUTS[i].byte] & (1u << BUTTON_INPUTS[i].bit))) m |= 1u << i;
+  return m;
+}
+
+static void print_config() {
+  Serial.print("CFG");
+  for (int i = 0; i < BUTTON_COUNT; i++) Serial.printf(" btn%d=%u,%u", i, cfg.act[i].type, cfg.act[i].code);
+  Serial.printf(" vol=%u,%u,%u,%u mouse=%u,%u,%u\n", cfg.vol_en, cfg.vol_mod, cfg.vol_down, cfg.vol_up,
+                cfg.mouse_scale, cfg.mouse_inv_x, cfg.mouse_inv_y);
+}
+
+// '!' line commands (used by the gtee-mapper.ps1 GUI). Replies start with CFG, STATE, NAMES, OK or ERR.
+static void handle_line(char* s) {
+  unsigned a, b, c, d;
+  int i;
+  if (!strcmp(s, "get")) print_config();
+  else if (!strcmp(s, "names")) {
+    Serial.print("NAMES");
+    for (i = 0; i < BUTTON_COUNT; i++) Serial.printf("|%s", BUTTON_INPUTS[i].name);
+    Serial.println();
+  }
+  else if (!strcmp(s, "state")) Serial.printf("STATE %lu\n", (unsigned long)pressed_mask());
+  else if (!strcmp(s, "save")) { cfg_save(); Serial.println("OK saved"); }
+  else if (!strcmp(s, "reload")) { Serial.println(cfg_load() ? "OK reloaded" : "OK no saved mapping, using defaults"); }
+  else if (!strcmp(s, "defaults")) { cfg_defaults(); Serial.println("OK defaults (not saved yet)"); }
+  else if (sscanf(s, "set btn%d=%u,%u", &i, &a, &b) == 3) {
+    if (i < 0 || i >= BUTTON_COUNT || a > ACT_MEDIA || b > 0xFFFF) { Serial.println("ERR bad btn value"); return; }
+    cfg.act[i].type = a; cfg.act[i].code = (a == ACT_NONE) ? 0 : b;
+    Serial.println("OK");
+  }
+  else if (sscanf(s, "set vol=%u,%u,%u,%u", &a, &b, &c, &d) == 4) {
+    if (b >= BUTTON_COUNT || c >= BUTTON_COUNT || d >= BUTTON_COUNT || b == c || b == d || c == d) { Serial.println("ERR bad vol value"); return; }
+    cfg.vol_en = a ? 1 : 0; cfg.vol_mod = b; cfg.vol_down = c; cfg.vol_up = d;
+    Serial.println("OK");
+  }
+  else if (sscanf(s, "set mouse=%u,%u,%u", &a, &b, &c) == 3) {
+    if (a < 1 || a > 10) { Serial.println("ERR scale must be 1-10"); return; }
+    cfg.mouse_scale = a; cfg.mouse_inv_x = b ? 1 : 0; cfg.mouse_inv_y = c ? 1 : 0;
+    Serial.println("OK");
+  }
+  else Serial.printf("ERR unknown command '%s'\n", s);
 }
 
 void loop() {
@@ -323,12 +454,19 @@ void loop() {
     for (int i = 0; i < rr.len; i++) n += snprintf(s + n, sizeof(s) - n, "%02X ", rr.data[i]);
     Serial.println(s);
   }
-  // Serial commands.
+  // Serial commands. Single letters act at once; a line starting with '!' is a mapping command.
+  static char line[96]; static int line_n = -1;   // -1 = not inside a '!' line
   while (Serial.available()) {
     int c = Serial.read();
+    if (line_n >= 0) {
+      if (c == '\r' || c == '\n') { line[line_n] = 0; handle_line(line); line_n = -1; }
+      else if (line_n < (int)sizeof(line) - 1) line[line_n++] = (char)c;
+      continue;
+    }
+    if (c == '!') { line_n = 0; continue; }
     if (c == 'r') { raw_print = !raw_print; Serial.printf("raw reports %s\n", raw_print ? "ON" : "OFF"); }
-    else if (c == 's') Serial.printf("controls addr %u, reports %lu, EP81 transfers done %lu (failed %lu, not-12-byte %lu), keep-alive %s sent %lu failed %lu\n",
-                                     ctrl_addr, (unsigned long)report_count, (unsigned long)xfer_done, (unsigned long)xfer_fail,
+    else if (c == 's') Serial.printf("controls addr %u, board re-attaches %lu, reports %lu, EP81 transfers done %lu (failed %lu, not-12-byte %lu), keep-alive %s sent %lu failed %lu\n",
+                                     ctrl_addr, (unsigned long)board_recoveries, (unsigned long)report_count, (unsigned long)xfer_done, (unsigned long)xfer_fail,
                                      (unsigned long)xfer_odd, keepalive_on ? "ON" : "OFF", (unsigned long)ka_sent, (unsigned long)ka_fail),
                        Serial.printf("t=%lu ms core1 loops %lu where %u frame %lu, output %s | ", (unsigned long)millis(), (unsigned long)core1_loops,
                                      core1_where, (unsigned long)pio_usb_host_get_frame_number(), hid_output ? "ON" : "OFF"),
@@ -384,33 +522,86 @@ void loop() {
     if (!combo_fired && now - combo_since >= EXIT_COMBO_MS) { combo_fired = true; esc_until = now + EXIT_COMBO_TAP_MS; }
   } else { combo_since = 0; combo_fired = false; }
 
-  // Keyboard: one key per pressed button (up to 6 at once). Help/Options keys are held back during the combo.
-  uint8_t keys[6] = { 0 }; int k = 0;
+  bool pressed[BUTTON_COUNT];
+  for (int i = 0; i < BUTTON_COUNT; i++) pressed[i] = !(b[BUTTON_INPUTS[i].byte] & (1u << BUTTON_INPUTS[i].bit));   // active low
+
+  // Buttons are "blocked" (their own action not sent) from the moment a combo claims them until they are released.
+  static bool blocked[BUTTON_COUNT] = { false };
+  static bool prev_pressed[BUTTON_COUNT] = { false };
+
+  // Volume combo: hold the modifier (Fly-by) and press down/up (Left/Right) -> media Volume Down/Up taps,
+  // repeating while held. Only a press that STARTS while the modifier is held counts, so holding Left and then
+  // pressing Fly-by doesn't change the volume.
+  static int vol_dir = -1;                 // -1 idle, 0 = down button held, 1 = up button held
+  static uint32_t vol_next = 0, media_tap_until = 0;
+  static uint16_t media_tap_code = 0;
+  if (cfg.vol_en) {
+    bool mod = pressed[cfg.vol_mod];
+    if (mod) {
+      for (int d = 0; d < 2; d++) {
+        int btn = d ? cfg.vol_up : cfg.vol_down;
+        if (pressed[btn] && !prev_pressed[btn]) {
+          blocked[btn] = true; blocked[cfg.vol_mod] = true;     // the modifier's own action stops for this hold
+          vol_dir = d; vol_next = now + VOLUME_REPEAT_DELAY_MS;
+          media_tap_code = d ? MEDIA_VOLUME_UP : MEDIA_VOLUME_DOWN; media_tap_until = now + MEDIA_TAP_MS;
+        }
+      }
+      if (vol_dir >= 0) {
+        int btn = vol_dir ? cfg.vol_up : cfg.vol_down;
+        if (!pressed[btn]) vol_dir = -1;
+        else if ((int32_t)(now - vol_next) >= 0) {
+          vol_next = now + VOLUME_REPEAT_MS;
+          media_tap_code = vol_dir ? MEDIA_VOLUME_UP : MEDIA_VOLUME_DOWN; media_tap_until = now + MEDIA_TAP_MS;
+        }
+      }
+    } else vol_dir = -1;
+  }
+  for (int i = 0; i < BUTTON_COUNT; i++) { if (!pressed[i]) blocked[i] = false; prev_pressed[i] = pressed[i]; }
+
+  // Build the keyboard / mouse-button / media outputs from each pressed button's action.
+  // Help/Options are held back during the exit combo.
+  uint8_t keys[6] = { 0 }; int k = 0; uint8_t modifiers = 0, mouse_btns = 0; uint16_t media = 0;
   for (int i = 0; i < BUTTON_COUNT; i++) {
-    const ButtonMap& m = BUTTONS[i];
-    bool pressed = !(b[m.byte] & (1u << m.bit));          // active low
-    if (combo && m.byte == 7 && (m.bit == 5 || m.bit == 6)) continue;
-    if (pressed && m.key && k < 6) keys[k++] = m.key;
+    if (!pressed[i] || blocked[i]) continue;
+    if (combo && BUTTON_INPUTS[i].byte == 7 && (BUTTON_INPUTS[i].bit == 5 || BUTTON_INPUTS[i].bit == 6)) continue;
+    const Action& a = cfg.act[i];
+    if (a.type == ACT_KEY && a.code) {
+      if (a.code >= 0xE0 && a.code <= 0xE7) modifiers |= 1u << (a.code - 0xE0);
+      else if (k < 6) keys[k++] = (uint8_t)a.code;
+    }
+    else if (a.type == ACT_MOUSE) mouse_btns |= a.code & 0x07;
+    else if (a.type == ACT_MEDIA && !media) media = a.code;
   }
   if ((int32_t)(esc_until - now) > 0 && k < 6) keys[k++] = EXIT_COMBO_KEY;
-  static uint8_t last_keys[6] = { 0 };
-  bool keys_changed = memcmp(keys, last_keys, 6) != 0;
+  if ((int32_t)(media_tap_until - now) > 0) media = media_tap_code;
 
+  static uint8_t last_keys[6] = { 0 }, last_modifiers = 0, last_mouse_btns = 0;
+  static uint16_t last_media = 0;
+  bool keys_changed = memcmp(keys, last_keys, 6) != 0 || modifiers != last_modifiers;
+
+  // One report per pass: keyboard first, then media, then mouse.
   if (!usb_hid.ready()) return;
   if (keys_changed) {
-    usb_hid.keyboardReport(RID_KEYBOARD, 0, keys);
-    memcpy(last_keys, keys, 6);
+    usb_hid.keyboardReport(RID_KEYBOARD, modifiers, keys);
+    memcpy(last_keys, keys, 6); last_modifiers = modifiers;
     last_send = millis();
     return;                                                 // next report on a later pass
   }
-  if (dx || dy) {
-    int32_t mx = dx * MOUSE_SCALE * (MOUSE_INVERT_X ? -1 : 1);
-    int32_t my = dy * MOUSE_SCALE * (MOUSE_INVERT_Y ? -1 : 1);
-    mx = constrain(mx, -127, 127); my = constrain(my, -127, 127);
-    usb_hid.mouseReport(RID_MOUSE, 0, (int8_t)mx, (int8_t)my, 0, 0);
+  if (media != last_media) {
+    usb_hid.sendReport(RID_CONSUMER, &media, 2);
+    last_media = media;
+    last_send = millis();
+    return;
+  }
+  if (dx || dy || mouse_btns != last_mouse_btns) {
+    int sx = cfg.mouse_scale * (cfg.mouse_inv_x ? -1 : 1);
+    int sy = cfg.mouse_scale * (cfg.mouse_inv_y ? -1 : 1);
+    int32_t mx = constrain(dx * sx, -127, 127);
+    int32_t my = constrain(dy * sy, -127, 127);
+    usb_hid.mouseReport(RID_MOUSE, mouse_btns, (int8_t)mx, (int8_t)my, 0, 0);
+    last_mouse_btns = mouse_btns;
     // Remove only what was sent (scaled back), keep any remainder for the next report.
-    int32_t sent_x = mx / (MOUSE_SCALE * (MOUSE_INVERT_X ? -1 : 1));
-    int32_t sent_y = my / (MOUSE_SCALE * (MOUSE_INVERT_Y ? -1 : 1));
+    int32_t sent_x = mx / sx, sent_y = my / sy;
     critical_section_enter_blocking(&state_lock); acc_dx -= sent_x; acc_dy -= sent_y; critical_section_exit(&state_lock);
     last_send = millis();
   }

@@ -10,6 +10,7 @@
 
 #include "pio_usb.h"
 #include "Adafruit_TinyUSB.h"
+#include "host/hcd.h"          // hcd_port_connect_status / hcd_event_device_* for the board auto-recovery
 #include "pico/util/queue.h"
 #include "pico/sync.h"
 #include "hardware/watchdog.h"
@@ -277,11 +278,34 @@ void setup1() {
 static volatile uint32_t core1_loops = 0;
 extern "C" uint32_t pio_usb_host_get_frame_number(void);
 
+// ---- Board auto-recovery (core 1). See BOARD_RECOVER_MS in config.h.
+#define HOST_RHPORT 1                       // USBHost.begin(1): PIO-USB root port
+static volatile uint32_t board_recoveries = 0;
+static void board_auto_recover() {
+  static uint32_t missing_since = 0, wait_ms = BOARD_RECOVER_MS, reattach_at = 0;
+  uint32_t now = millis();
+  if (reattach_at) {                        // second half of a re-attach: "plug" the board back in
+    if ((int32_t)(now - reattach_at) >= 0) { reattach_at = 0; missing_since = now; hcd_event_device_attach(HOST_RHPORT, false); }
+    return;
+  }
+  if (ctrl_addr) { missing_since = 0; wait_ms = BOARD_RECOVER_MS; return; }        // all good
+  if (!hcd_port_connect_status(HOST_RHPORT)) { missing_since = 0; return; }       // nothing plugged in: a real attach will come
+  if (!missing_since) { missing_since = now; return; }
+  if (now - missing_since < wait_ms) return;
+  board_recoveries++;
+  logf_core1("board connected but controls not mounted for %lu ms -> re-attaching it (#%lu)",
+             (unsigned long)(now - missing_since), (unsigned long)board_recoveries);
+  hcd_event_device_remove(HOST_RHPORT, false);    // "unplug" (TinyUSB unmounts the hub and everything behind it)
+  reattach_at = now + 300;
+  wait_ms = (wait_ms * 2 > BOARD_RECOVER_MAX_MS) ? BOARD_RECOVER_MAX_MS : wait_ms * 2;
+}
+
 void loop1() {
   core1_loops++;
   core1_where = 1;
   USBHost.task();
   core1_where = 2;
+  board_auto_recover();
   if (do_list) { do_list = false; list_devices(); }
   if (do_clear_halt) { do_clear_halt = false; if (ctrl_addr) run_clear_halt(ctrl_addr); else logf_core1("no controls device mounted"); }
   if (do_game_init) { do_game_init = false; if (ctrl_addr) run_game_init(ctrl_addr); else logf_core1("no controls device mounted"); }
@@ -441,8 +465,8 @@ void loop() {
     }
     if (c == '!') { line_n = 0; continue; }
     if (c == 'r') { raw_print = !raw_print; Serial.printf("raw reports %s\n", raw_print ? "ON" : "OFF"); }
-    else if (c == 's') Serial.printf("controls addr %u, reports %lu, EP81 transfers done %lu (failed %lu, not-12-byte %lu), keep-alive %s sent %lu failed %lu\n",
-                                     ctrl_addr, (unsigned long)report_count, (unsigned long)xfer_done, (unsigned long)xfer_fail,
+    else if (c == 's') Serial.printf("controls addr %u, board re-attaches %lu, reports %lu, EP81 transfers done %lu (failed %lu, not-12-byte %lu), keep-alive %s sent %lu failed %lu\n",
+                                     ctrl_addr, (unsigned long)board_recoveries, (unsigned long)report_count, (unsigned long)xfer_done, (unsigned long)xfer_fail,
                                      (unsigned long)xfer_odd, keepalive_on ? "ON" : "OFF", (unsigned long)ka_sent, (unsigned long)ka_fail),
                        Serial.printf("t=%lu ms core1 loops %lu where %u frame %lu, output %s | ", (unsigned long)millis(), (unsigned long)core1_loops,
                                      core1_where, (unsigned long)pio_usb_host_get_frame_number(), hid_output ? "ON" : "OFF"),

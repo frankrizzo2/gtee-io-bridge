@@ -42,6 +42,14 @@
 // --- Safety net: if the USB host core (core 1) stops making progress for this long, reboot the Pico.
 #define CORE1_STALL_REBOOT_MS 1000
 
+// --- Auto-recovery: if the I/O board is plugged in (its USB lines are up) but the controls device hasn't
+// --- mounted for this long, re-attach the board (like unplugging and replugging its USB cable). Fixes a
+// --- start-up where the board wasn't ready the first time: TinyUSB gives up after a couple of retries and
+// --- otherwise only tries again after a real unplug. Only the board side is reset; the PC keeps the keyboard
+// --- and mouse. The wait doubles after each try (up to BOARD_RECOVER_MAX_MS), e.g. while the cabinet is off.
+#define BOARD_RECOVER_MS      5000
+#define BOARD_RECOVER_MAX_MS  60000
+
 // --- Buttons -> actions ---
 // Byte 7 bits (and byte 8 bit 7), active low.
 // These are only the FACTORY DEFAULTS. The mapping can be changed at run time over the serial port
