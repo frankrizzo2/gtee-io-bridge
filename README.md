@@ -82,16 +82,23 @@ Converting a Silver Strike, PowerPutt or Target Toss pedestal? Those games don't
 
 ## Installing the firmware
 
-1. Hold **BOOTSEL** on the Pico and plug it into the PC. A drive called **RPI-RP2** appears.
-2. Copy **`gtee-bridge.uf2`** onto it. The Pico restarts as the bridge.
+No build tools needed:
+
+1. Download **`gtee-bridge.uf2`** from the [latest release](../../releases/latest) (also grab `gtee-mapper.bat` and `gtee-mapper.ps1` if you want to change the button mapping later; keep the two in the same folder).
+2. Hold **BOOTSEL** on the Pico and plug it into the PC. A drive called **RPI-RP2** appears.
+3. Copy **`gtee-bridge.uf2`** onto it. The Pico restarts as the bridge.
 
 The LED **blinks** while it waits for the board and goes **solid** once it is receiving reports.
+
+**Updating** to a newer release works the same way (BOOTSEL + copy the new `.uf2`). Your saved button mapping is kept.
 
 ## Using it
 
 When the PC turns on, the Pico starts with it and the controls work within about half a second of the board being powered. No software needs to run on the PC.
 
 Switching the cabinet off and on while the PC is running is fine. The controls drop out while the cabinet is off and come back by themselves a few seconds after it powers up. The keyboard and mouse stay connected to the PC throughout, so the game just sees no input for a moment.
+
+If the board isn't ready the first time the Pico looks for it (for example the PC and cabinet power up together), the bridge notices that the board is plugged in but its controls haven't connected, and after 5 seconds re-connects it by itself, the same as unplugging and replugging its USB cable. It keeps retrying with a longer wait each time (up to once a minute). You shouldn't ever need to replug a cable to get the controls back.
 
 ### Default keys
 
@@ -130,7 +137,7 @@ The Pico also shows up as a COM port (115200 baud):
 
 | Command | Does |
 |---|---|
-| `s` | Status (reports received, errors) |
+| `s` | Status (reports received, errors, automatic board re-attaches) |
 | `r` | Print raw reports (useful for mapping a different board) |
 | `l` | Log history and connected devices |
 | `o` | Turn keyboard/mouse output on/off |
@@ -142,6 +149,7 @@ Everything board-specific is in [`gtee-bridge/config.h`](gtee-bridge/config.h):
 - `VOLUME_COMBO_*`: default volume combo buttons and repeat timing
 - `MOUSE_SCALE`, `MOUSE_INVERT_X`, `MOUSE_INVERT_Y` (defaults; also adjustable in the GUI)
 - `EXIT_COMBO_MS`, `EXIT_COMBO_KEY`
+- `BOARD_RECOVER_MS`, `BOARD_RECOVER_MAX_MS`: how long to wait before re-connecting a board that didn't come up, and the longest wait between retries
 - `CTRL_VID` / `CTRL_PID` / `CTRL_EP_IN`: which device and endpoint to read
 
 ### Building from source
@@ -150,6 +158,8 @@ Requirements, all of which matter:
 - **arduino-cli** with the **Earle Philhower RP2040 core** (tested with 6.4.0), USB stack **Adafruit TinyUSB**, CPU **120 MHz**
 - Library **Pico PIO USB 0.7.3 or newer.** 0.7.2 has a bug that hangs the USB host about every 2 minutes.
 - Build flag **`-DCFG_TUH_API_EDPT_XFER=1`.** Without it, only the first report ever arrives. The sketch refuses to compile without it.
+
+Run these from the folder you cloned or downloaded the repository into:
 
 ```powershell
 .\build.ps1                 # writes gtee-bridge.uf2
